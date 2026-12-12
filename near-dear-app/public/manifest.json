@@ -1,0 +1,18 @@
+{
+  "name": "Near Dear Safety",
+  "short_name": "Near Dear",
+  "description": "Live companion safety tracker with daytime street maps, distance, walking steps, daily timeline, and background GPS.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F766E",
+  "icons": [
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/854/854878.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

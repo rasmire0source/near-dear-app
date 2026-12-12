@@ -1,0 +1,25 @@
+{
+  "name": "near-dear-map",
+  "version": "3.0.1",
+  "description": "Near Dear — Live Companion Safety Radar & Companion App (Daytime Street Map, Web + PWA + Android APK)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "cap:init": "npx cap init \"Near Dear\" \"com.neardear.safety\" --web-dir=\"public\" && npx cap add android",
+    "cap:sync": "npx cap sync android",
+    "cap:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/cli": "^6.2.0",
+    "@capacitor/core": "^6.2.0",
+    "@capgo/background-geolocation": "^6.1.0",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.4",
+    "sqlite3": "^5.1.7"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

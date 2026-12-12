@@ -1,0 +1,17 @@
+{
+  "appId": "com.neardear.safety",
+  "appName": "Near Dear",
+  "webDir": "public",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "useLegacyBridge": true,
+    "backgroundColor": "#F8FAFC"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
