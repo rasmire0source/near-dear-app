@@ -1,18 +1,16 @@
 {
-  "name": "Near Dear Safety",
-  "short_name": "Near Dear",
-  "description": "Live companion safety tracker with daytime street maps, distance, walking steps, daily timeline, and background GPS.",
+  "name": "Near Dear Map",
+  "short_name": "NearDear",
+  "description": "Real-time multi-modal friend location tracker with live train rails, room & personal DM chat, shortest follow path, and offline timeline",
   "start_url": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#F8FAFC",
-  "theme_color": "#0F766E",
+  "background_color": "#0B111E",
+  "theme_color": "#0B111E",
   "icons": [
     {
       "src": "https://cdn-icons-png.flaticon.com/512/854/854878.png",
       "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     }
   ]
 }
