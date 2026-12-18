@@ -1,782 +1,837 @@
-// =========================================================================
-// 0. SERVER CONFIG (WEB vs. CAPACITOR ANDROID APK)
-// =========================================================================
-const DEPLOYED_SERVER_URL = "https://near-dear-map.onrender.com";
-const isNativeApp = Boolean(
-  window.Capacitor &&
-  typeof window.Capacitor.isNativePlatform === "function" &&
-  window.Capacitor.isNativePlatform()
-);
+document.addEventListener("DOMContentLoaded", () => {
+  const socket = typeof io === "function" ? io({ reconnection: true, reconnectionDelay: 1500 }) : null;
 
-const socket =
-  typeof io === "function"
-    ? isNativeApp
-      ? io(DEPLOYED_SERVER_URL, { reconnection: true, reconnectionDelay: 1500 })
-      : io({ reconnection: true, reconnectionDelay: 1500 })
-    : null;
+  const STATIONS_CACHE_KEY = "neardear_all_india_stations_v1";
+  const STATIONS_GEOJSON_URL = "https://cdn.jsdelivr.net/gh/datameet/railways@master/stations.json";
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
-// =========================================================================
-// 1. BRIGHT GOOGLE-STYLE STREET MAP + HYBRID TOGGLE
-// =========================================================================
-const layers = [
-  {
-    name: "Streets",
-    tile: L.tileLayer("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      attribution: "Map data &copy; Google"
-    })
-  },
-  {
-    name: "Hybrid",
-    tile: L.tileLayer("https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      attribution: "Imagery &copy; Google"
-    })
-  }
-];
-let layerIdx = 0;
+  const STORAGE_KEY = "neardear_session_v3";
+  const LOGS_KEY = "neardear_eod_logs_v3";
+  const BUFFER_KEY = "neardear_offline_buffer_v3";
+  const CHAT_KEY = "neardear_chat_v3";
 
-const map = L.map("map", { zoomControl: false }).setView([18.5289, 73.8744], 16);
-layers[0].tile.addTo(map);
+  const FALLBACK_STATIONS = [
+    { code: "PUNE", name: "Pune Junction", lat: 18.5289, lng: 73.8744 },
+    { code: "SVJR", name: "Shivajinagar", lat: 18.5322, lng: 73.8453 },
+    { code: "LNL",  name: "Lonavala", lat: 18.7485, lng: 73.4072 },
+    { code: "KYN",  name: "Kalyan Junction", lat: 19.2356, lng: 73.1305 },
+    { code: "CSMT", name: "CSMT Mumbai", lat: 18.9398, lng: 72.8355 },
+    { code: "SC",   name: "Secunderabad Junction", lat: 17.4344, lng: 78.5013 },
+    { code: "VSKP", name: "Visakhapatnam Junction", lat: 17.7219, lng: 83.2896 },
+    { code: "BAM",  name: "Brahmapur", lat: 19.3075, lng: 84.7963 },
+    { code: "BBS",  name: "Bhubaneswar", lat: 20.2665, lng: 85.8433 }
+  ];
 
-// =========================================================================
-// 2. STATE, STORAGE, STEPS & OFFLINE BUFFER
-// =========================================================================
-const STORAGE_KEY = "neardear_d3_session";
-const LOGS_KEY = "neardear_d3_logs";
-const BUFFER_KEY = "neardear_d3_buffer";
-const DAILY_STATS_KEY = "neardear_d3_stats";
+  let STATIONS = [...FALLBACK_STATIONS];
+  let globalNearbyStations = [];
 
-function getTodayDateKey() {
-  return new Date().toISOString().slice(0, 10);
-}
+  const byId = (id) => document.getElementById(id);
+  const todayStr = () => new Date().toISOString().slice(0, 10);
+  const safeJson = (raw, fb) => { try { return JSON.parse(raw) ?? fb; } catch (_) { return fb; } };
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const pruneOldChats = (list) => (Array.isArray(list) ? list : []).filter((m) => m && Number(m.ts) >= Date.now() - SEVEN_DAYS_MS);
 
-function safeParseJson(raw, fallback) {
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed ?? fallback;
-  } catch (_) {
-    return fallback;
-  }
-}
+  let session = safeJson(localStorage.getItem(STORAGE_KEY), null);
+  let eodLogs = safeJson(localStorage.getItem(LOGS_KEY), []).filter(
+    (p) => p && new Date(p.timestamp).toISOString().slice(0, 10) === todayStr()
+  );
+  let offlineBuffer = safeJson(localStorage.getItem(BUFFER_KEY), []);
+  let chatHistory = pruneOldChats(safeJson(localStorage.getItem(CHAT_KEY), []));
+  localStorage.setItem(CHAT_KEY, JSON.stringify(chatHistory));
 
-let dailyStats = safeParseJson(localStorage.getItem(DAILY_STATS_KEY), null);
-if (!dailyStats || dailyStats.date !== getTodayDateKey()) {
-  dailyStats = { date: getTodayDateKey(), totalMeters: 0, steps: 0 };
-  localStorage.setItem(DAILY_STATS_KEY, JSON.stringify(dailyStats));
-}
+  let watchId = null;
+  let wakeLock = null;
+  let lastAnnouncedStation = null;
+  let latestOwnPoint = null;
+  let scrubberMarker = null;
 
-let session = safeParseJson(localStorage.getItem(STORAGE_KEY), null);
-let routeLogs = safeParseJson(localStorage.getItem(LOGS_KEY), []).filter(
-  (p) => p && new Date(p.timestamp).toISOString().slice(0, 10) === getTodayDateKey()
-);
-let offlineBuffer = safeParseJson(localStorage.getItem(BUFFER_KEY), []);
+  const liveMembers = {};
+  const memberTrails = {};
+  const trailPolylines = {};
+  const friendMarkers = {};
 
-let watchId = null;
-let wakeLock = null;
-let backgroundGeoRunning = false;
-let batteryLevel = null;
-let lastGeocoded = null;
-let currentStreet = "Locating street...";
-let lastRouteFetch = 0;
-let hasCenteredFirstFix = false;
-let hasHardwarePedometer = false;
+  let chatMode = "room";
+  let activeDmUserId = "";
+  let unreadChatCount = 0;
 
-const members = {};
-const markers = {};
-let trailLine = null;
-let friendRouteLine = null;
-let scrubberMarker = null;
+  let followingUserId = null;
+  let followRouteLine = null;
+  let lastFollowRouteFetch = 0;
 
-function byId(id) {
-  return document.getElementById(id);
-}
+  let railsOverlayVisible = false;
+  let currentPlaceName = "Locating...";
+  let currentRailLine = "";
+  let lastGeocodePos = null;
+  let lastGeocodeTime = 0;
+  let lastRailQueryPos = null;
+  let lastRailQueryTime = 0;
 
-function showToast(msg, isSos = false) {
-  const stack = byId("toastStack");
-  if (!stack) return;
-  const el = document.createElement("div");
-  el.className = `toast ${isSos ? "sos" : ""}`;
-  el.textContent = msg;
-  stack.appendChild(el);
-  setTimeout(() => el.remove(), isSos ? 8500 : 4000);
-}
+  // =========================================================================
+  // 1. MAP: ONLY STREETS & HYBRID + RAILS OVERLAY
+  // =========================================================================
+  const streetsLayer = L.tileLayer("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
+    maxZoom: 20, attribution: "Map data &copy; Google"
+  });
+  const hybridLayer = L.tileLayer("https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
+    maxZoom: 20, attribution: "Imagery &copy; Google"
+  });
+  const railwayTrackOverlay = L.tileLayer("https://{s}.tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", {
+    maxZoom: 19, opacity: 0.92, attribution: "&copy; OpenRailwayMap"
+  });
 
-function playSosAlarm() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    osc.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.6);
-  } catch (_) {}
-}
+  const map = L.map("map", { zoomControl: true }).setView([18.5289, 73.8744], 14);
+  streetsLayer.addTo(map);
+  const stationGeofenceLayer = L.layerGroup().addTo(map);
 
-function addTimelineEvent(message, ts = Date.now(), isSos = false) {
-  const feed = byId("timelineFeed");
-  if (!feed) return;
-  const empty = feed.querySelector(".empty-tl");
-  if (empty) empty.remove();
-  const div = document.createElement("div");
-  div.className = `feed-card ${isSos ? "sos" : ""}`;
-  div.innerHTML = `<strong>${message}</strong><div class="feed-time">${new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</div>`;
-  feed.prepend(div);
-}
-
-function haversineMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371000;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-async function getStreetName(lat, lng) {
-  if (!navigator.onLine) return `${lat.toFixed(5)}, ${lng.toFixed(5)} (Offline)`;
-  if (lastGeocoded && haversineMeters(lat, lng, lastGeocoded.lat, lastGeocoded.lng) < 60) {
-    return currentStreet;
-  }
-  lastGeocoded = { lat, lng };
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      const a = data.address || {};
-      const parts = [
-        a.amenity || a.building || a.road,
-        a.neighbourhood || a.suburb || a.quarter,
-        a.city || a.town || a.village
-      ].filter(Boolean);
-      currentStreet = parts.length
-        ? parts.join(", ")
-        : data.display_name || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-    }
-  } catch (_) {
-    currentStreet = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-  }
-  return currentStreet;
-}
-
-function refreshStatsUI() {
-  const kmNum = (dailyStats.totalMeters / 1000).toFixed(2);
-  const stepsTxt = dailyStats.steps.toLocaleString();
-  if (byId("valTotalDist")) byId("valTotalDist").textContent = kmNum;
-  if (byId("valStepCount")) byId("valStepCount").textContent = stepsTxt;
-  if (byId("tlDist")) byId("tlDist").textContent = `${kmNum} km`;
-  if (byId("tlSteps")) byId("tlSteps").textContent = stepsTxt;
-  if (byId("valBattery") && batteryLevel != null) {
-    byId("valBattery").textContent = `${batteryLevel}%`;
-  }
-}
-
-function renderDayTimeline() {
-  const scrubber = byId("dayScrubber");
-  const feed = byId("timelineFeed");
-  if (!scrubber || !feed || routeLogs.length === 0) return;
-
-  scrubber.max = String(routeLogs.length - 1);
-  scrubber.value = String(routeLogs.length - 1);
-
-  if (routeLogs.length > 1) {
-    if (trailLine) map.removeLayer(trailLine);
-    trailLine = L.polyline(
-      routeLogs.map((p) => [p.lat, p.lng]),
-      { color: "#14B8A6", weight: 4, opacity: 0.65, dashArray: "6, 6" }
-    ).addTo(map);
-  }
-
-  const stops = [];
-  for (const pt of routeLogs) {
-    const last = stops[stops.length - 1];
-    if (last && last.address === pt.address) {
-      last.endTime = pt.timestamp;
-      last.steps = pt.steps || last.steps;
+  function setMapStyle(style) {
+    map.removeLayer(streetsLayer);
+    map.removeLayer(hybridLayer);
+    if (style === "hybrid") {
+      hybridLayer.addTo(map);
+      byId("btnMapHybrid").classList.add("active");
+      byId("btnMapStreets").classList.remove("active");
     } else {
-      stops.push({
-        address: pt.address,
-        startTime: pt.timestamp,
-        endTime: pt.timestamp,
-        steps: pt.steps || 0
-      });
+      streetsLayer.addTo(map);
+      byId("btnMapStreets").classList.add("active");
+      byId("btnMapHybrid").classList.remove("active");
     }
+    if (railsOverlayVisible) railwayTrackOverlay.bringToFront();
   }
 
-  feed.innerHTML = [...stops]
-    .reverse()
-    .map((s) => {
-      const t1 = new Date(s.startTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      const t2 = new Date(s.endTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      const timeRange = t1 === t2 ? t1 : `${t1} - ${t2}`;
-      return `<div class="feed-card"><strong>${s.address}</strong><div class="feed-time">${timeRange} &bull; ${Number(s.steps || 0).toLocaleString()} steps</div></div>`;
-    })
-    .join("");
-}
+  byId("btnMapStreets").onclick = () => setMapStyle("streets");
+  byId("btnMapHybrid").onclick = () => setMapStyle("hybrid");
 
-async function updateRoadRoute() {
-  if (!session || !navigator.onLine) return;
-  const self = members[session.userId];
-  const friends = Object.values(members).filter((m) => m.userId !== session.userId);
-  if (!self || friends.length === 0) return;
+  function setRailsOverlay(show) {
+    if (show && !railsOverlayVisible) {
+      railwayTrackOverlay.addTo(map);
+      railwayTrackOverlay.bringToFront();
+      railsOverlayVisible = true;
+    } else if (!show && railsOverlayVisible) {
+      map.removeLayer(railwayTrackOverlay);
+      railsOverlayVisible = false;
+    }
+    const btn = byId("btnToggleRails");
+    btn.classList.toggle("active", railsOverlayVisible);
+    btn.textContent = railsOverlayVisible ? "Rails: ON" : "Rails: OFF";
+  }
 
-  const friend = friends[0];
-  if (Date.now() - lastRouteFetch < 15000) return;
-  lastRouteFetch = Date.now();
+  byId("btnToggleRails").onclick = () => setRailsOverlay(!railsOverlayVisible);
 
-  try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${self.lng},${self.lat};${friend.lng},${friend.lat}?overview=full&geometries=geojson`;
-    const res = await fetch(url);
-    if (res.ok) {
+  // =========================================================================
+  // 2. GEO, STATIONS & WORLDWIDE RAIL DETECTION
+  // =========================================================================
+  function haversineMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function calcPathMeters(points) {
+    let total = 0;
+    for (let i = 1; i < points.length; i++) {
+      const d = haversineMeters(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
+      if (d < 5000) total += d;
+    }
+    return total;
+  }
+
+  function showToast(msg) {
+    const stack = byId("toastStack");
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => el.remove(), 4500);
+  }
+
+  function renderVisibleStationGeofences() {
+    stationGeofenceLayer.clearLayers();
+    if (map.getZoom() < 10) return;
+    const bounds = map.getBounds().pad(0.15);
+    const combined = [...globalNearbyStations, ...STATIONS];
+    const seen = new Set();
+    let count = 0;
+    for (const st of combined) {
+      const key = `${st.lat.toFixed(3)},${st.lng.toFixed(3)}`;
+      if (seen.has(key)) continue;
+      if (bounds.contains([st.lat, st.lng])) {
+        seen.add(key);
+        L.circle([st.lat, st.lng], { radius: 500, color: "#F59E0B", weight: 1.2, fillOpacity: 0.06 })
+          .addTo(stationGeofenceLayer)
+          .bindPopup(`<strong>${escapeHtml(st.name)} ${st.code ? `(${escapeHtml(st.code)})` : ""}</strong><br/>500m Station Geofence`);
+        if (++count >= 100) break;
+      }
+    }
+  }
+  map.on("moveend", renderVisibleStationGeofences);
+
+  async function loadAllIndiaStations() {
+    const cached = localStorage.getItem(STATIONS_CACHE_KEY);
+    if (cached) {
+      const parsed = safeJson(cached, []);
+      if (parsed.length > 500) { STATIONS = parsed; renderVisibleStationGeofences(); return; }
+    }
+    try {
+      const res = await fetch(STATIONS_GEOJSON_URL);
+      if (!res.ok) return;
+      const geojson = await res.json();
+      const parsedStations = [];
+      for (const f of geojson.features || []) {
+        if (!f.geometry || !Array.isArray(f.geometry.coordinates)) continue;
+        const [lng, lat] = f.geometry.coordinates;
+        const props = f.properties || {};
+        const code = (props.code || props.station_code || "").trim().toUpperCase();
+        const name = (props.name || props.station_name || code).trim();
+        if (code && Number.isFinite(lat) && Number.isFinite(lng)) parsedStations.push({ code, name, lat, lng });
+      }
+      if (parsedStations.length > 500) {
+        STATIONS = parsedStations;
+        try { localStorage.setItem(STATIONS_CACHE_KEY, JSON.stringify(parsedStations)); } catch (_) {}
+        renderVisibleStationGeofences();
+      }
+    } catch (_) {}
+  }
+
+  async function updateLivePlaceName(lat, lng) {
+    if (!navigator.onLine) return `${lat.toFixed(4)}, ${lng.toFixed(4)} (Offline)`;
+    const moved = lastGeocodePos ? haversineMeters(lat, lng, lastGeocodePos.lat, lastGeocodePos.lng) : 9999;
+    if (moved < 300 && Date.now() - lastGeocodeTime < 25000) return currentPlaceName;
+    lastGeocodePos = { lat, lng };
+    lastGeocodeTime = Date.now();
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=14`);
+      if (res.ok) {
+        const data = await res.json();
+        const a = data.address || {};
+        const parts = [a.suburb || a.town || a.village || a.road, a.city || a.county || a.state_district, a.state].filter(Boolean);
+        currentPlaceName = parts.length ? [...new Set(parts)].join(", ") : (data.display_name || `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+      }
+    } catch (_) {}
+    return currentPlaceName;
+  }
+
+  async function fetchNearbyRailsAndStations(lat, lng) {
+    if (!navigator.onLine) return;
+    const moved = lastRailQueryPos ? haversineMeters(lat, lng, lastRailQueryPos.lat, lastRailQueryPos.lng) : 99999;
+    if (moved < 4000 && Date.now() - lastRailQueryTime < 35000) return;
+    lastRailQueryPos = { lat, lng };
+    lastRailQueryTime = Date.now();
+    try {
+      const q = `[out:json][timeout:10];(node["railway"~"station|halt"](around:15000,${lat},${lng});way["railway"="rail"](around:400,${lat},${lng}););out center 35;`;
+      const res = await fetch("https://overpass-api.de/api/interpreter", { method: "POST", body: "data=" + encodeURIComponent(q) });
+      if (!res.ok) return;
       const data = await res.json();
-      const route = data.routes && data.routes[0];
-      if (route) {
-        const roadKm = (route.distance / 1000).toFixed(1);
-        const mins = Math.max(1, Math.round(route.duration / 60));
-        if (byId("fhSubMeta")) {
-          byId("fhSubMeta").textContent = `${roadKm} km away • ${mins} min drive • ${friend.speedKmh} km/h`;
+      const found = [];
+      let detectedRail = "";
+      for (const el of data.elements || []) {
+        const tags = el.tags || {};
+        if (el.type === "node" && (tags.railway === "station" || tags.railway === "halt") && tags.name) {
+          found.push({ code: (tags.ref || tags["railway:ref"] || "").toUpperCase(), name: tags.name, lat: el.lat, lng: el.lon });
+        } else if (el.type === "way" && tags.railway === "rail" && !detectedRail) {
+          detectedRail = tags.name || tags.operator || (tags.electrified ? "Electrified Rail Track" : "Active Rail Track");
         }
-        const latLngs = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-        if (friendRouteLine) map.removeLayer(friendRouteLine);
-        friendRouteLine = L.polyline(latLngs, { color: "#14B8A6", weight: 5, opacity: 0.9 }).addTo(map);
+      }
+      if (found.length > 0) { globalNearbyStations = found; renderVisibleStationGeofences(); }
+      if (detectedRail) {
+        currentRailLine = detectedRail;
+        byId("teleRailLine").textContent = `Rail: ${currentRailLine}`;
+        byId("teleRailLine").classList.remove("hidden");
+      }
+    } catch (_) {}
+  }
+
+  function findNearestStation(lat, lng) {
+    const pool = [...globalNearbyStations, ...STATIONS];
+    let nearest = pool[0];
+    let minDist = Infinity;
+    for (const st of pool) {
+      if (Math.abs(st.lat - lat) > 0.6 || Math.abs(st.lng - lng) > 0.6) continue;
+      const d = haversineMeters(lat, lng, st.lat, st.lng);
+      if (d < minDist) { minDist = d; nearest = st; }
+    }
+    if (minDist === Infinity) {
+      for (const st of pool) {
+        const d = haversineMeters(lat, lng, st.lat, st.lng);
+        if (d < minDist) { minDist = d; nearest = st; }
       }
     }
-  } catch (_) {}
-}
-
-function upsertPin(member) {
-  if (!member || !Number.isFinite(member.lat) || !Number.isFinite(member.lng)) return;
-  const isSelf = session && member.userId === session.userId;
-  const initial = (member.name || "?").trim().charAt(0).toUpperCase();
-  const label = isSelf ? "Me" : member.name;
-
-  const html = `
-    <div class="pin-wrap">
-      <div class="pin-circle ${isSelf ? "" : "friend"} ${member.sos ? "sos" : ""}">${initial}</div>
-      <div class="pin-tag">${label}</div>
-    </div>
-  `;
-  const icon = L.divIcon({ className: "", html, iconSize: [0, 0] });
-
-  if (markers[member.userId]) {
-    markers[member.userId].setLatLng([member.lat, member.lng]);
-    markers[member.userId].setIcon(icon);
-  } else {
-    markers[member.userId] = L.marker([member.lat, member.lng], { icon }).addTo(map);
-  }
-}
-
-function updateDeckHud() {
-  if (!session) return;
-  const self = members[session.userId];
-  const friends = Object.values(members).filter((m) => m.userId !== session.userId);
-
-  if (self && byId("selfStreet")) {
-    byId("selfStreet").textContent = `You: ${self.address || "Locating..."}`;
+    return { station: nearest, distanceMeters: minDist };
   }
 
-  if (friends.length === 0) {
-    byId("waitingBox")?.classList.remove("hidden");
-    byId("btnZoomFriend")?.classList.add("hidden");
-    byId("btnFitBoth")?.classList.add("hidden");
-    if (byId("fhHeaderText")) byId("fhHeaderText").textContent = `${session.name} • Live`;
-    if (byId("fhStreet") && self) byId("fhStreet").textContent = self.address || "Locating street...";
-    if (byId("fhSubMeta") && self) byId("fhSubMeta").textContent = `Moving at ${self.speedKmh} km/h • Updated just now`;
-    return;
+  function triggerArrivalAlert(name, station) {
+    const label = station.code ? `${station.name} (${station.code})` : station.name;
+    const msg = `${name} arrived at ${label}`;
+    showToast(msg);
+    const feed = byId("arrivalFeed");
+    if (feed.querySelector(".empty-msg")) feed.innerHTML = "";
+    const item = document.createElement("div");
+    item.className = "list-card";
+    item.innerHTML = `<strong>${escapeHtml(msg)}</strong><div class="meta-line">${new Date().toLocaleTimeString()}</div>`;
+    feed.prepend(item);
   }
 
-  const f = friends[0];
-  byId("waitingBox")?.classList.add("hidden");
-  byId("btnZoomFriend")?.classList.remove("hidden");
-  byId("btnFitBoth")?.classList.remove("hidden");
-  if (byId("fhHeaderText")) byId("fhHeaderText").textContent = `Tracking ${f.name} • ${f.online ? "Live" : "Offline"}`;
-  if (byId("fhStreet")) byId("fhStreet").textContent = f.address || "Acquiring street...";
-  if (byId("fhSubMeta")) byId("fhSubMeta").textContent = `Moving at ${f.speedKmh} km/h • Battery ${f.battery != null ? f.battery + "%" : "--"}`;
-  if (byId("valBattery") && f.battery != null) byId("valBattery").textContent = `${f.battery}%`;
-}
-
-function flushOfflineBuffer() {
-  if (!session || offlineBuffer.length === 0 || !navigator.onLine || !socket || !socket.connected) return;
-  const batch = offlineBuffer.slice(0, 500);
-  socket.emit("offline_batch", { roomCode: session.room, points: batch });
-  offlineBuffer = offlineBuffer.slice(500);
-  localStorage.setItem(BUFFER_KEY, JSON.stringify(offlineBuffer));
-  if (offlineBuffer.length > 0) setTimeout(flushOfflineBuffer, 400);
-}
-
-async function onLocationUpdate(lat, lng, speedMs) {
-  if (!session || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  const speedKmh = speedMs && speedMs > 0 ? Math.round(speedMs * 3.6) : 0;
-  const street = await getStreetName(lat, lng);
-
-  const prev = routeLogs[routeLogs.length - 1];
-  const movedMeters = prev ? haversineMeters(prev.lat, prev.lng, lat, lng) : 0;
-  let shouldLog = false;
-
-  if (!prev || movedMeters >= 20) {
-    shouldLog = true;
-    if (prev && movedMeters < 5000) {
-      dailyStats.totalMeters += movedMeters;
-      if (!hasHardwarePedometer && speedKmh >= 1 && speedKmh <= 7) {
-        dailyStats.steps += Math.round(movedMeters * 1.32);
+  // =========================================================================
+  // 3. COVERED PATH TRAILS & SHORTEST-PATH FOLLOW
+  // =========================================================================
+  function updateCoveredTrail(userId, lat, lng, isSelf) {
+    if (!memberTrails[userId]) memberTrails[userId] = [];
+    const trail = memberTrails[userId];
+    const last = trail[trail.length - 1];
+    if (!last || haversineMeters(last[0], last[1], lat, lng) >= 12) {
+      trail.push([lat, lng]);
+      if (trail.length > 1500) trail.shift();
+    }
+    if (trail.length > 1) {
+      if (trailPolylines[userId]) {
+        trailPolylines[userId].setLatLngs(trail);
+      } else {
+        trailPolylines[userId] = L.polyline(trail, {
+          color: isSelf ? "#16A34A" : "#0D9488", weight: 4, opacity: 0.82, dashArray: "7, 7"
+        }).addTo(map);
       }
-      localStorage.setItem(DAILY_STATS_KEY, JSON.stringify(dailyStats));
     }
   }
 
-  const isOnlineNow = Boolean(navigator.onLine && socket && socket.connected);
+  function startFollowing(userId) {
+    if (!session || userId === session.userId || !liveMembers[userId]) return;
+    followingUserId = userId;
+    lastFollowRouteFetch = 0;
+    byId("followBanner").classList.remove("hidden");
+    byId("followText").textContent = `Following ${liveMembers[userId].name} • Calculating shortest path...`;
+    updateFollowRoute(true);
+    renderFriendsList();
+  }
 
-  const pt = {
-    roomCode: session.room,
-    userId: session.userId,
-    name: session.name,
-    lat,
-    lng,
-    speedKmh,
-    battery: batteryLevel,
-    steps: dailyStats.steps,
-    address: street,
-    logToHistory: shouldLog,
-    online: isOnlineNow ? 1 : 0,
-    timestamp: Date.now()
+  function stopFollowing() {
+    followingUserId = null;
+    if (followRouteLine) { map.removeLayer(followRouteLine); followRouteLine = null; }
+    byId("followBanner").classList.add("hidden");
+    renderFriendsList();
+  }
+
+  async function updateFollowRoute(force = false) {
+    if (!followingUserId || !latestOwnPoint) return;
+    const target = liveMembers[followingUserId];
+    if (!target || !Number.isFinite(target.lat)) { stopFollowing(); return; }
+    if (!force && Date.now() - lastFollowRouteFetch < 8000) return;
+    lastFollowRouteFetch = Date.now();
+
+    const straightKm = (haversineMeters(latestOwnPoint.lat, latestOwnPoint.lng, target.lat, target.lng) / 1000).toFixed(2);
+    try {
+      const url = `https://router.project-osrm.org/route/v1/driving/${latestOwnPoint.lng},${latestOwnPoint.lat};${target.lng},${target.lat}?overview=full&geometries=geojson`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        const route = data.routes && data.routes[0];
+        if (route) {
+          const km = (route.distance / 1000).toFixed(2);
+          const mins = Math.max(1, Math.round(route.duration / 60));
+          const latLngs = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+          if (followRouteLine) followRouteLine.setLatLngs(latLngs);
+          else followRouteLine = L.polyline(latLngs, { color: "#2563EB", weight: 5, opacity: 0.92 }).addTo(map);
+          byId("followText").textContent = `Following ${target.name} • ${km} km • ${mins} min`;
+          if (force) map.fitBounds(followRouteLine.getBounds(), { padding: [70, 70] });
+          return;
+        }
+      }
+    } catch (_) {}
+
+    const fallback = [[latestOwnPoint.lat, latestOwnPoint.lng], [target.lat, target.lng]];
+    if (followRouteLine) followRouteLine.setLatLngs(fallback);
+    else followRouteLine = L.polyline(fallback, { color: "#2563EB", weight: 4, dashArray: "6, 6" }).addTo(map);
+    byId("followText").textContent = `Following ${target.name} • ${straightKm} km (Direct)`;
+  }
+
+  byId("btnStopFollow").onclick = stopFollowing;
+
+  // =========================================================================
+  // 4. CHAT (ROOM + PERSONAL DM, 7-DAY AUTO-DELETE)
+  // =========================================================================
+  function updateUnreadBadges() {
+    ["navChatUnread", "mobChatUnread"].forEach((id) => {
+      const el = byId(id);
+      el.textContent = String(unreadChatCount);
+      el.classList.toggle("hidden", unreadChatCount === 0);
+    });
+  }
+
+  function refreshDmDropdown() {
+    const sel = byId("dmRecipientSelect");
+    const others = Object.values(liveMembers).filter((m) => !session || m.userId !== session.userId);
+    if (others.length === 0) {
+      sel.innerHTML = `<option value="">Waiting for companions...</option>`;
+      activeDmUserId = "";
+      return;
+    }
+    if (!others.some((m) => m.userId === activeDmUserId)) activeDmUserId = others[0].userId;
+    sel.innerHTML = others
+      .map((m) => `<option value="${escapeHtml(m.userId)}" ${m.userId === activeDmUserId ? "selected" : ""}>${escapeHtml(m.name)}</option>`)
+      .join("");
+  }
+
+  function renderChatMessages() {
+    const box = byId("chatMessages");
+    if (!session) {
+      box.innerHTML = `<div class="empty-msg">Connect to a room to start chatting. Messages auto-delete after 7 days.</div>`;
+      return;
+    }
+    chatHistory = pruneOldChats(chatHistory);
+    const filtered = chatHistory.filter((msg) => {
+      if (msg.room !== session.room) return false;
+      if (chatMode === "room") return msg.type === "room";
+      if (!activeDmUserId) return false;
+      return msg.type === "dm" && (
+        (msg.fromId === session.userId && msg.toId === activeDmUserId) ||
+        (msg.fromId === activeDmUserId && msg.toId === session.userId)
+      );
+    });
+
+    if (filtered.length === 0) {
+      box.innerHTML = chatMode === "room"
+        ? `<div class="empty-msg">No room messages in the last 7 days. Say hello to ${escapeHtml(session.room)}!</div>`
+        : `<div class="empty-msg">${activeDmUserId ? "No private messages yet. Only you and this person see this chat." : "Waiting for a companion to join for Personal DM."}</div>`;
+      return;
+    }
+
+    box.innerHTML = filtered.map((m) => {
+      const isMe = m.fromId === session.userId;
+      const time = new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const dmTag = m.type === "dm" ? `<span class="dm-badge">Private</span>` : "";
+      return `
+        <div class="msg-bubble ${isMe ? "me" : ""}">
+          <div class="msg-meta"><strong>${isMe ? "You" : escapeHtml(m.fromName)}</strong> ${dmTag} <span>${time}</span></div>
+          <div>${escapeHtml(m.text)}</div>
+        </div>
+      `;
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function openPersonalDm(userId) {
+    chatMode = "dm";
+    activeDmUserId = userId;
+    byId("btnChatRoom").classList.remove("active");
+    byId("btnChatDm").classList.add("active");
+    byId("dmRecipientRow").classList.remove("hidden");
+    refreshDmDropdown();
+    switchTab("chat");
+    renderChatMessages();
+    byId("chatInput").focus();
+  }
+
+  byId("btnChatRoom").onclick = () => {
+    chatMode = "room";
+    byId("btnChatRoom").classList.add("active");
+    byId("btnChatDm").classList.remove("active");
+    byId("dmRecipientRow").classList.add("hidden");
+    renderChatMessages();
   };
 
-  if (shouldLog) {
-    routeLogs.push(pt);
-    if (routeLogs.length > 2000) routeLogs = routeLogs.slice(-2000);
-    localStorage.setItem(LOGS_KEY, JSON.stringify(routeLogs));
-    renderDayTimeline();
-  }
+  byId("btnChatDm").onclick = () => {
+    chatMode = "dm";
+    byId("btnChatRoom").classList.remove("active");
+    byId("btnChatDm").classList.add("active");
+    byId("dmRecipientRow").classList.remove("hidden");
+    refreshDmDropdown();
+    renderChatMessages();
+  };
 
-  refreshStatsUI();
-  members[session.userId] = pt;
-  upsertPin(pt);
-  updateDeckHud();
-  updateRoadRoute();
+  byId("dmRecipientSelect").addEventListener("change", (e) => {
+    activeDmUserId = e.target.value;
+    renderChatMessages();
+  });
 
-  if (!hasCenteredFirstFix) {
-    hasCenteredFirstFix = true;
-    map.setView([lat, lng], 16);
-  }
+  byId("chatForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!session || !socket) { showToast("Connect to a room first"); return; }
+    const input = byId("chatInput");
+    const text = input.value.trim();
+    if (!text) return;
 
-  if (isOnlineNow) {
-    socket.emit("location_update", pt);
-    if (offlineBuffer.length > 0) flushOfflineBuffer();
-  } else if (shouldLog) {
-    offlineBuffer.push(pt);
-    if (offlineBuffer.length > 2000) offlineBuffer = offlineBuffer.slice(-2000);
-    localStorage.setItem(BUFFER_KEY, JSON.stringify(offlineBuffer));
-  }
-}
-
-function getInviteLink() {
-  const code = session ? session.room : "SAFE-381";
-  const base = isNativeApp ? DEPLOYED_SERVER_URL : window.location.origin;
-  return `${base}/t/${encodeURIComponent(code)}`;
-}
-
-function shareWhatsApp() {
-  if (!session) return;
-  const text = `Join my live safety circle on Near Dear (Room: ${session.room}): ${getInviteLink()}`;
-  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank");
-}
-
-function startBackgroundGeolocation() {
-  if (!isNativeApp || backgroundGeoRunning) return;
-  if (!window.Capacitor || typeof window.Capacitor.registerPlugin !== "function") return;
-  try {
-    const BackgroundGeolocation = window.Capacitor.registerPlugin("BackgroundGeolocation");
-    BackgroundGeolocation.start(
-      {
-        backgroundTitle: "Near Dear Safety Active",
-        backgroundMessage: "Running in background — tracking location & steps",
-        requestPermissions: true,
-        stale: false,
-        distanceFilter: 15
-      },
-      (loc, err) => {
-        if (!err && loc) onLocationUpdate(loc.latitude, loc.longitude, loc.speed);
-      }
-    );
-    backgroundGeoRunning = true;
-  } catch (_) {}
-}
-
-function stopBackgroundGeolocation() {
-  if (!isNativeApp || !backgroundGeoRunning) return;
-  try {
-    if (window.Capacitor && typeof window.Capacitor.registerPlugin === "function") {
-      window.Capacitor.registerPlugin("BackgroundGeolocation").stop();
+    if (chatMode === "dm") {
+      const target = liveMembers[activeDmUserId];
+      if (!target) { showToast("Select a companion for Personal DM"); return; }
+      socket.emit("chat_message", {
+        id: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+        room: session.room, type: "dm",
+        fromId: session.userId, fromName: session.name,
+        toId: target.userId, toName: target.name, text, ts: Date.now()
+      });
+    } else {
+      socket.emit("chat_message", {
+        id: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+        room: session.room, type: "room",
+        fromId: session.userId, fromName: session.name, text, ts: Date.now()
+      });
     }
-  } catch (_) {}
-  backgroundGeoRunning = false;
-}
+    input.value = "";
+  });
 
-function startTrackingSession() {
-  if (!session) return;
-  hasCenteredFirstFix = false;
-  byId("joinSheet")?.classList.add("hidden");
-  byId("circleSheet")?.classList.remove("hidden");
-  byId("btnTopInvite")?.classList.remove("hidden");
-
-  const badge = byId("topRoomBadge");
-  if (badge) {
-    badge.textContent = session.room;
-    badge.classList.remove("hidden");
+  // =========================================================================
+  // 5. SOCKET.IO LIVE SYNC
+  // =========================================================================
+  function updateNetworkUI() {
+    const online = Boolean(navigator.onLine && socket && socket.connected);
+    const badge = byId("netBadge");
+    badge.className = `status-chip ${online ? "online" : "offline"}`;
+    badge.querySelector(".net-text").textContent = online ? "Connected" : `Offline (${offlineBuffer.length})`;
+    byId("teleBuffer").textContent = `${offlineBuffer.length} pts`;
   }
 
-  refreshStatsUI();
-  renderDayTimeline();
-
-  if ("wakeLock" in navigator && navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
-    navigator.wakeLock.request("screen").then((wl) => { wakeLock = wl; }).catch(() => {});
+  function flushOfflineBuffer() {
+    if (!session || !socket || !socket.connected || offlineBuffer.length === 0) return;
+    socket.emit("trail_batch", { roomCode: session.room, points: offlineBuffer });
+    offlineBuffer = [];
+    localStorage.setItem(BUFFER_KEY, JSON.stringify(offlineBuffer));
+    updateNetworkUI();
   }
 
-  if (socket && navigator.onLine) {
-    socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
+  if (socket) {
+    socket.on("connect", () => {
+      updateNetworkUI();
+      if (session) {
+        socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
+        flushOfflineBuffer();
+      }
+    });
+
+    socket.on("disconnect", updateNetworkUI);
+
+    socket.on("room_snapshot", (list) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((m) => {
+        if (!m || !m.userId) return;
+        liveMembers[m.userId] = m;
+        if (Number.isFinite(m.lat) && Number.isFinite(m.lng)) {
+          upsertMapPin(m);
+          updateCoveredTrail(m.userId, m.lat, m.lng, session && m.userId === session.userId);
+        }
+      });
+      refreshDmDropdown();
+      renderFriendsList();
+    });
+
+    socket.on("member_joined", ({ name }) => {
+      showToast(`${name} joined the room`);
+      if (session && eodLogs.length > 0) {
+        socket.emit("trail_batch", { roomCode: session.room, points: eodLogs.slice(-150) });
+      }
+    });
+
+    socket.on("member_moved", (m) => {
+      if (!m || !m.userId) return;
+      liveMembers[m.userId] = m;
+      upsertMapPin(m);
+      updateCoveredTrail(m.userId, m.lat, m.lng, false);
+      refreshDmDropdown();
+      renderFriendsList();
+      if (followingUserId === m.userId) updateFollowRoute();
+
+      const { station, distanceMeters } = findNearestStation(m.lat, m.lng);
+      const key = `${m.userId}_${station.code || station.name}`;
+      if (distanceMeters <= 500 && !window[key]) {
+        window[key] = true;
+        triggerArrivalAlert(m.name, station);
+      }
+    });
+
+    socket.on("trail_batch", (points) => {
+      if (!Array.isArray(points)) return;
+      points.forEach((pt) => {
+        if (pt && pt.userId && Number.isFinite(pt.lat) && Number.isFinite(pt.lng)) {
+          updateCoveredTrail(pt.userId, pt.lat, pt.lng, session && pt.userId === session.userId);
+        }
+      });
+    });
+
+    socket.on("chat_history", (rows) => {
+      if (!Array.isArray(rows)) return;
+      const byIdMap = new Map(chatHistory.map((m) => [m.id, m]));
+      rows.forEach((r) => byIdMap.set(r.id, r));
+      chatHistory = pruneOldChats(Array.from(byIdMap.values())).sort((a, b) => a.ts - b.ts).slice(-300);
+      localStorage.setItem(CHAT_KEY, JSON.stringify(chatHistory));
+      renderChatMessages();
+    });
+
+    socket.on("chat_message", (msg) => {
+      if (!msg || !msg.text) return;
+      if (!chatHistory.some((m) => m.id === msg.id)) {
+        chatHistory.push(msg);
+        chatHistory = pruneOldChats(chatHistory).slice(-300);
+        localStorage.setItem(CHAT_KEY, JSON.stringify(chatHistory));
+      }
+      const isMe = session && msg.fromId === session.userId;
+      const chatOpen = byId("tab-chat").classList.contains("active");
+      if (!isMe && !chatOpen) {
+        unreadChatCount += 1;
+        updateUnreadBadges();
+        showToast(msg.type === "dm" ? `Private DM from ${msg.fromName}: ${msg.text}` : `${msg.fromName}: ${msg.text}`);
+      }
+      renderChatMessages();
+    });
+
+    socket.on("member_left", ({ userId }) => {
+      if (friendMarkers[userId]) { map.removeLayer(friendMarkers[userId]); delete friendMarkers[userId]; }
+      if (followingUserId === userId) stopFollowing();
+      delete liveMembers[userId];
+      refreshDmDropdown();
+      renderFriendsList();
+    });
   }
 
-  if (isNativeApp) {
-    startBackgroundGeolocation();
-  } else if ("geolocation" in navigator) {
-    navigator.geolocation.getCurrentPosition(
-      (p) => onLocationUpdate(p.coords.latitude, p.coords.longitude, p.coords.speed),
-      () => {},
-      { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
-    );
-    if (watchId === null) {
+  // =========================================================================
+  // 6. GPS TRACKING, MINIMIZE RECOVERY & UI EVENTS
+  // =========================================================================
+  async function handleNewCoordinates(lat, lng, speedMs) {
+    if (!session || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    const speedKmh = speedMs && speedMs > 0 ? Math.round(speedMs * 3.6) : 0;
+
+    const placeName = await updateLivePlaceName(lat, lng);
+    fetchNearbyRailsAndStations(lat, lng);
+    const { station: nearest, distanceMeters: minDist } = findNearestStation(lat, lng);
+
+    byId("teleSpeed").textContent = `${speedKmh} km/h`;
+    byId("teleStation").textContent = `${nearest.code || nearest.name} (${(minDist / 1000).toFixed(1)} km)`;
+    byId("teleLocation").textContent = `Location: ${placeName}`;
+
+    const stKey = nearest.code || nearest.name;
+    if (minDist <= 500 && lastAnnouncedStation !== stKey) {
+      lastAnnouncedStation = stKey;
+      triggerArrivalAlert(session.name, nearest);
+    }
+
+    const prev = eodLogs[eodLogs.length - 1];
+    const moved = prev ? haversineMeters(prev.lat, prev.lng, lat, lng) : 999;
+
+    const pt = {
+      room: session.room,
+      userId: session.userId,
+      name: session.name,
+      vehicle: session.vehicle || "",
+      lat, lng, speedKmh, placeName,
+      railLine: currentRailLine || "",
+      nearestStation: nearest.code ? `${nearest.name} (${nearest.code})` : nearest.name,
+      timestamp: Date.now()
+    };
+
+    latestOwnPoint = pt;
+    liveMembers[session.userId] = pt;
+
+    if (!prev || moved >= 12) {
+      eodLogs.push(pt);
+      if (eodLogs.length > 2000) eodLogs = eodLogs.slice(-2000);
+      localStorage.setItem(LOGS_KEY, JSON.stringify(eodLogs));
+      updateCoveredTrail(session.userId, lat, lng, true);
+      renderTimeline();
+    }
+
+    byId("teleDist").textContent = `${(calcPathMeters(eodLogs) / 1000).toFixed(2)} km`;
+    renderFriendsList();
+    upsertMapPin(pt);
+    if (followingUserId) updateFollowRoute();
+
+    if (socket && socket.connected && navigator.onLine) {
+      socket.emit("location_update", pt);
+      if (offlineBuffer.length > 0) flushOfflineBuffer();
+    } else if (!prev || moved >= 12) {
+      offlineBuffer.push(pt);
+      localStorage.setItem(BUFFER_KEY, JSON.stringify(offlineBuffer));
+      updateNetworkUI();
+    }
+  }
+
+  function upsertMapPin(member) {
+    const isSelf = session && member.userId === session.userId;
+    const html = `<div class="vehicle-pin ${isSelf ? "self-pin" : ""}"><span>${escapeHtml(isSelf ? "Me" : member.name)}</span><span class="pin-tag">${member.speedKmh || 0} km/h</span></div>`;
+    const icon = L.divIcon({ className: "", html, iconSize: [140, 32], iconAnchor: [70, 16] });
+    const locLine = member.placeName ? `<br/>Location: ${escapeHtml(member.placeName)}` : "";
+    const railLine = member.railLine ? `<br/>Rail: ${escapeHtml(member.railLine)}` : "";
+    const popupHtml = `<strong>${escapeHtml(member.name)}${isSelf ? " (You)" : ""}</strong>${locLine}${railLine}<br/>Near: ${escapeHtml(member.nearestStation || "Locating...")}`;
+
+    if (friendMarkers[member.userId]) {
+      friendMarkers[member.userId].setLatLng([member.lat, member.lng]);
+      friendMarkers[member.userId].setIcon(icon);
+      friendMarkers[member.userId].setPopupContent(popupHtml);
+    } else {
+      friendMarkers[member.userId] = L.marker([member.lat, member.lng], { icon }).addTo(map).bindPopup(popupHtml);
+    }
+  }
+
+  function renderFriendsList() {
+    const listEl = byId("friendsList");
+    const members = Object.values(liveMembers);
+    byId("navFriendCount").textContent = members.length;
+
+    if (members.length === 0) {
+      listEl.innerHTML = `<div class="empty-msg">Waiting for companions to join room ${escapeHtml(session?.room || "")}.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = "";
+    members.forEach((member) => {
+      const isSelf = session && member.userId === session.userId;
+      const isFollowing = followingUserId === member.userId;
+      const card = document.createElement("div");
+      card.className = "list-card friend-card";
+      card.innerHTML = `
+        <div class="friend-top">
+          <div>
+            <strong>${escapeHtml(member.name)} ${isSelf ? "(You)" : ""}</strong>
+            <div class="meta-line">${escapeHtml(member.placeName || member.nearestStation || "Locating...")} &bull; ${member.speedKmh || 0} km/h</div>
+            ${member.railLine ? `<div class="meta-line" style="color:#FCD34D">Rail: ${escapeHtml(member.railLine)}</div>` : ""}
+          </div>
+        </div>
+        ${isSelf ? "" : `
+          <div class="friend-actions">
+            <button class="btn btn-xs ${isFollowing ? "btn-danger-outline" : "btn-blue"} flex-1 btn-follow-user" type="button">
+              ${isFollowing ? "Stop Follow" : "Follow Shortest Path"}
+            </button>
+            <button class="btn btn-xs btn-subtle btn-dm-user" type="button">Personal DM</button>
+          </div>`}
+      `;
+      card.querySelector(".friend-top").onclick = () => {
+        if (Number.isFinite(member.lat)) map.setView([member.lat, member.lng], 16);
+      };
+      if (!isSelf) {
+        card.querySelector(".btn-follow-user").onclick = () => isFollowing ? stopFollowing() : startFollowing(member.userId);
+        card.querySelector(".btn-dm-user").onclick = () => openPersonalDm(member.userId);
+      }
+      listEl.appendChild(card);
+    });
+  }
+
+  function switchTab(target) {
+    document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+    if (target === "chat") { unreadChatCount = 0; updateUnreadBadges(); renderChatMessages(); }
+  }
+  document.querySelectorAll("[data-tab]").forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+
+  function copyInviteLink() {
+    if (!session) return;
+    const url = `${window.location.origin}/?room=${encodeURIComponent(session.room)}`;
+    navigator.clipboard.writeText(url).catch(() => {});
+    showToast(`Invite link copied for ${session.room}`);
+  }
+
+  function startTrackingSession() {
+    if (!session) return;
+    byId("setupCard").classList.add("hidden");
+    byId("activeCard").classList.remove("hidden");
+    byId("btnHeaderInvite").classList.remove("hidden");
+    byId("activeRoomCode").textContent = session.room;
+
+    eodLogs.forEach((pt) => updateCoveredTrail(session.userId, pt.lat, pt.lng, true));
+    byId("teleDist").textContent = `${(calcPathMeters(eodLogs) / 1000).toFixed(2)} km`;
+
+    if ("wakeLock" in navigator) navigator.wakeLock.request("screen").then((w) => { wakeLock = w; }).catch(() => {});
+    if (socket && socket.connected) {
+      socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
+    }
+    renderChatMessages();
+
+    if ("geolocation" in navigator && watchId === null) {
       watchId = navigator.geolocation.watchPosition(
-        (p) => onLocationUpdate(p.coords.latitude, p.coords.longitude, p.coords.speed),
+        (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
         (err) => showToast(`GPS notice: ${err.message}`),
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
       );
     }
   }
-}
 
-function bindUiEvents() {
-  if (byId("btnMapLayer")) {
-    byId("btnMapLayer").onclick = () => {
-      try { map.removeLayer(layers[layerIdx].tile); } catch (_) {}
-      layerIdx = (layerIdx + 1) % layers.length;
-      layers[layerIdx].tile.addTo(map);
-      if (byId("layerLabel")) byId("layerLabel").textContent = layers[layerIdx].name;
-    };
-  }
+  byId("btnGenRoom").onclick = () => {
+    byId("inputRoom").value = "SAFE-" + Math.floor(100 + Math.random() * 900);
+  };
 
-  if (byId("btnNewCode")) {
-    byId("btnNewCode").onclick = () => {
-      if (byId("inputRoom")) byId("inputRoom").value = "SAFE-" + Math.floor(100 + Math.random() * 900);
-    };
-  }
+  byId("btnConnect").onclick = () => {
+    const name = byId("inputName").value.trim() || "Traveler";
+    const room = byId("inputRoom").value.trim().toUpperCase() || ("SAFE-" + Math.floor(100 + Math.random() * 900));
+    const vehicle = byId("inputVehicle").value.trim();
+    session = { userId: "u_" + Math.random().toString(36).slice(2, 9), name, room, vehicle, connectedAt: Date.now() };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+    startTrackingSession();
+  };
 
-  if (byId("btnStartShare")) {
-    byId("btnStartShare").onclick = () => {
-      const name = (byId("inputName")?.value || "").trim() || "Me";
-      const room = (byId("inputRoom")?.value || "").trim().toUpperCase() || ("SAFE-" + Math.floor(100 + Math.random() * 900));
-      if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
-        DeviceMotionEvent.requestPermission().catch(() => {});
-      }
-      session = { userId: "u_" + Math.random().toString(36).substring(2, 9), name, room };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
-      startTrackingSession();
-    };
-  }
+  byId("btnDisconnect").onclick = () => {
+    if (!confirm("End live location sharing and disconnect?")) return;
+    stopFollowing();
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    if (wakeLock) wakeLock.release().catch(() => {});
+    if (session && socket) socket.emit("leave_room", { roomCode: session.room, userId: session.userId });
+    localStorage.removeItem(STORAGE_KEY);
+    session = null;
+    byId("activeCard").classList.add("hidden");
+    byId("btnHeaderInvite").classList.add("hidden");
+    byId("setupCard").classList.remove("hidden");
+    showToast("Disconnected");
+  };
 
-  if (byId("btnLeave")) {
-    byId("btnLeave").onclick = () => {
-      if (!confirm("End live safety session?")) return;
-      stopBackgroundGeolocation();
-      if (watchId !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchId);
-        watchId = null;
-      }
-      if (wakeLock && typeof wakeLock.release === "function") wakeLock.release().catch(() => {});
-      if (session && socket) socket.emit("manual_disconnect", { roomCode: session.room, userId: session.userId });
-      localStorage.removeItem(STORAGE_KEY);
-      session = null;
-      byId("circleSheet")?.classList.add("hidden");
-      byId("btnTopInvite")?.classList.add("hidden");
-      byId("topRoomBadge")?.classList.add("hidden");
-      byId("joinSheet")?.classList.remove("hidden");
-    };
-  }
+  byId("btnCopyRoom").onclick = copyInviteLink;
+  byId("btnHeaderInvite").onclick = copyInviteLink;
+  byId("btnCenterMe").onclick = () => {
+    if (session && friendMarkers[session.userId]) map.setView(friendMarkers[session.userId].getLatLng(), 16);
+  };
 
-  if (byId("btnTopInvite")) byId("btnTopInvite").onclick = shareWhatsApp;
-  if (byId("btnShareWa")) byId("btnShareWa").onclick = shareWhatsApp;
-
-  if (byId("btnCopyLink")) {
-    byId("btnCopyLink").onclick = () => {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        navigator.clipboard.writeText(getInviteLink()).catch(() => {});
-      }
-      showToast("Invite link copied!");
-    };
-  }
-
-  if (byId("btnCheckIn")) {
-    byId("btnCheckIn").onclick = () => {
-      if (!session) return;
-      const msg = `${session.name} checked in: Safe at ${currentStreet}`;
-      addTimelineEvent(msg, Date.now(), false);
-      if (socket && navigator.onLine) {
-        socket.emit("station_alert", { roomCode: session.room, message: msg, timestamp: Date.now() });
-      }
-      showToast("Safe check-in sent!");
-    };
-  }
-
-  if (byId("btnZoomFriend")) {
-    byId("btnZoomFriend").onclick = () => {
-      const f = Object.values(members).find((m) => !session || m.userId !== session.userId);
-      if (f) map.setView([f.lat, f.lng], 17);
-    };
-  }
-
-  if (byId("btnRecenter")) {
-    byId("btnRecenter").onclick = () => {
-      if (session && members[session.userId]) {
-        const me = members[session.userId];
-        map.setView([me.lat, me.lng], 17);
-      }
-    };
-  }
-
-  if (byId("btnFitBoth")) {
-    byId("btnFitBoth").onclick = () => {
-      const coords = Object.values(members).map((m) => [m.lat, m.lng]);
-      if (coords.length > 1) map.fitBounds(coords, { padding: [80, 80] });
-    };
-  }
-
-  if (byId("dayScrubber")) {
-    byId("dayScrubber").addEventListener("input", (e) => {
-      const pt = routeLogs[Number(e.target.value)];
-      if (!pt) return;
-      if (byId("scrubberTime")) {
-        byId("scrubberTime").textContent = new Date(pt.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      }
-      if (scrubberMarker) map.removeLayer(scrubberMarker);
-      scrubberMarker = L.circleMarker([pt.lat, pt.lng], { radius: 7, color: "#14B8A6", fillColor: "#0B111E", fillOpacity: 1 }).addTo(map);
-      map.setView([pt.lat, pt.lng], 17);
+  function renderTimeline() {
+    const list = byId("timelineList");
+    const scrubber = byId("dayScrubber");
+    if (eodLogs.length === 0) return;
+    scrubber.max = String(eodLogs.length - 1);
+    scrubber.value = String(eodLogs.length - 1);
+    list.innerHTML = "";
+    [...eodLogs].reverse().slice(0, 40).forEach((pt) => {
+      const div = document.createElement("div");
+      div.className = "list-card";
+      div.innerHTML = `
+        <div class="section-row" style="margin-bottom:2px">
+          <strong>${pt.speedKmh} km/h</strong>
+          <span class="mono hint">${new Date(pt.timestamp).toLocaleTimeString()}</span>
+        </div>
+        <div class="meta-line">${escapeHtml(pt.placeName || pt.nearestStation)}${pt.railLine ? ` &bull; ${escapeHtml(pt.railLine)}` : ""}</div>
+      `;
+      list.appendChild(div);
     });
   }
 
-  if (byId("btnExportGpx")) {
-    byId("btnExportGpx").onclick = () => {
-      const pts = routeLogs.map((p) => `<trkpt lat="${p.lat}" lon="${p.lng}"><time>${new Date(p.timestamp).toISOString()}</time></trkpt>`).join("\n");
-      const gpx = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1"><trk><trkseg>${pts}</trkseg></trk></gpx>`;
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
-      a.download = `near-dear-${getTodayDateKey()}.gpx`;
-      a.click();
-    };
-  }
-
-  document.querySelectorAll("[data-view]").forEach((btn) => {
-    btn.onclick = () => {
-      const v = btn.dataset.view;
-      document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
-      document.querySelectorAll(".dview").forEach((el) => el.classList.toggle("active", el.id === `view-${v}`));
-    };
+  byId("dayScrubber").addEventListener("input", (e) => {
+    const pt = eodLogs[Number(e.target.value)];
+    if (!pt) return;
+    byId("scrubberTime").textContent = new Date(pt.timestamp).toLocaleTimeString();
+    if (scrubberMarker) map.removeLayer(scrubberMarker);
+    scrubberMarker = L.circleMarker([pt.lat, pt.lng], { radius: 7, color: "#14B8A6", fillColor: "#0B111E", fillOpacity: 1 }).addTo(map);
+    map.setView([pt.lat, pt.lng], 15);
   });
 
-  const track = byId("sosSliderTrack");
-  const thumb = byId("sosThumb");
-  const label = byId("sosSliderLabel");
-  if (track && thumb) {
-    let dragging = false;
-    let startX = 0;
+  byId("btnExportJson").onclick = () => {
+    const blob = new Blob([JSON.stringify(eodLogs, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `near-dear-timeline-${todayStr()}.json`;
+    a.click();
+  };
 
-    thumb.addEventListener("pointerdown", (e) => {
-      dragging = true;
-      startX = e.clientX;
-      thumb.setPointerCapture(e.pointerId);
-    });
-
-    thumb.addEventListener("pointermove", (e) => {
-      if (!dragging) return;
-      const maxSlide = track.clientWidth - thumb.clientWidth - 10;
-      const delta = Math.max(0, Math.min(maxSlide, e.clientX - startX));
-      thumb.style.transform = `translateX(${delta}px)`;
-      if (delta >= maxSlide * 0.88) {
-        dragging = false;
-        thumb.style.transform = `translateX(${maxSlide}px)`;
-        if (session) {
-          const self = members[session.userId] || {};
-          addTimelineEvent(`SOS SENT: ${session.name} near ${currentStreet}`, Date.now(), true);
-          if (socket && navigator.onLine) {
-            socket.emit("sos_trigger", {
-              roomCode: session.room,
-              userId: session.userId,
-              name: session.name,
-              address: currentStreet,
-              lat: self.lat,
-              lng: self.lng
-            });
-          }
-          showToast("SOS Emergency Alert Sent!", true);
-          if (label) label.textContent = "SOS Sent!";
-          setTimeout(() => {
-            thumb.style.transform = "translateX(0px)";
-            if (label) label.textContent = "Slide for SOS";
-          }, 3000);
-        }
-      }
-    });
-
-    thumb.addEventListener("pointerup", () => {
-      if (!dragging) return;
-      dragging = false;
-      thumb.style.transform = "translateX(0px)";
-    });
-  }
-}
-
-window.addEventListener("online", () => {
-  if (byId("connDot")) byId("connDot").className = "status-dot online";
-  if (session && socket && !socket.connected) socket.connect();
-  flushOfflineBuffer();
-});
-
-window.addEventListener("offline", () => {
-  if (byId("connDot")) byId("connDot").className = "status-dot offline";
-});
-
-if (socket) {
-  socket.on("connect", () => {
-    if (byId("connDot")) byId("connDot").className = "status-dot online";
-    if (session) {
-      socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && session && "geolocation" in navigator) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
+        () => {}, { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+      );
       flushOfflineBuffer();
     }
   });
 
-  socket.on("disconnect", () => {
-    if (byId("connDot")) byId("connDot").className = "status-dot offline";
-  });
+  window.addEventListener("online", () => { updateNetworkUI(); flushOfflineBuffer(); });
+  window.addEventListener("offline", updateNetworkUI);
 
-  socket.on("room_snapshot", ({ members: list }) => {
-    if (!Array.isArray(list)) return;
-    list.forEach((m) => {
-      const item = {
-        userId: m.user_id,
-        name: m.name,
-        lat: m.lat,
-        lng: m.lng,
-        speedKmh: m.speed_kmh || 0,
-        battery: m.battery,
-        steps: m.steps || 0,
-        address: m.address || "Locating...",
-        sos: m.sos,
-        online: m.online,
-        updatedAt: m.updated_at
-      };
-      members[item.userId] = item;
-      upsertPin(item);
-    });
-    updateDeckHud();
-    updateRoadRoute();
-  });
+  const sharedRoom = new URLSearchParams(window.location.search).get("room");
+  if (sharedRoom && !session) byId("inputRoom").value = sharedRoom.trim().toUpperCase();
 
-  socket.on("member_moved", (m) => {
-    if (!m || !m.userId) return;
-    members[m.userId] = m;
-    upsertPin(m);
-    updateDeckHud();
-    updateRoadRoute();
-  });
-
-  socket.on("sos_alert", (alert) => {
-    if (!alert) return;
-    const text = `SOS ALERT: ${alert.name} near ${alert.address}`;
-    addTimelineEvent(text, alert.timestamp, true);
-    showToast(text, true);
-    playSosAlarm();
-    if (alert.lat && alert.lng) map.setView([alert.lat, alert.lng], 17);
-  });
-
-  socket.on("station_alert", (alert) => {
-    if (!alert) return;
-    addTimelineEvent(alert.message, alert.timestamp, false);
-    showToast(alert.message, false);
-  });
-
-  socket.on("member_offline", ({ userId, lastSeen }) => {
-    if (members[userId]) {
-      members[userId].online = 0;
-      members[userId].updatedAt = lastSeen;
-      updateDeckHud();
-    }
-  });
-
-  socket.on("member_left", ({ userId }) => {
-    if (markers[userId]) {
-      map.removeLayer(markers[userId]);
-      delete markers[userId];
-    }
-    delete members[userId];
-    updateDeckHud();
-  });
-}
-
-if ("getBattery" in navigator && typeof navigator.getBattery === "function") {
-  navigator.getBattery().then((bat) => {
-    batteryLevel = Math.round(bat.level * 100);
-    refreshStatsUI();
-    bat.addEventListener("levelchange", () => {
-      batteryLevel = Math.round(bat.level * 100);
-      refreshStatsUI();
-    });
-  }).catch(() => {});
-}
-
-if ("ondevicemotion" in window) {
-  let lastStepTime = 0;
-  let lastMag = 9.8;
-  window.addEventListener("devicemotion", (event) => {
-    if (!session) return;
-    const acc = event.accelerationIncludingGravity;
-    if (!acc || acc.x == null) return;
-    hasHardwarePedometer = true;
-    const mag = Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
-    const delta = Math.abs(mag - lastMag);
-    lastMag = mag;
-    const now = Date.now();
-    if (delta > 1.8 && delta < 8.0 && now - lastStepTime > 350) {
-      lastStepTime = now;
-      dailyStats.steps += 1;
-      localStorage.setItem(DAILY_STATS_KEY, JSON.stringify(dailyStats));
-      refreshStatsUI();
-    }
-  });
-}
-
-if ("serviceWorker" in navigator && !isNativeApp) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
-  });
-}
-
-const match = window.location.pathname.match(/\/t\/([^/]+)/i);
-if (match && !session && byId("inputRoom")) {
-  byId("inputRoom").value = decodeURIComponent(match[1]).toUpperCase();
-}
-
-if (byId("connDot")) {
-  byId("connDot").className = `status-dot ${navigator.onLine ? "online" : "offline"}`;
-}
-
-bindUiEvents();
-if (session) startTrackingSession();
+  updateNetworkUI();
+  renderVisibleStationGeofences();
+  loadAllIndiaStations();
+  renderTimeline();
+  if (session) startTrackingSession();
+});
