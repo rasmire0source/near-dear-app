@@ -3,173 +3,224 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Near Dear &mdash; Live Safety Deck</title>
-  <link rel="manifest" href="/manifest.json" />
+  <title>Near Dear Map &mdash; Live Safety, Chat &amp; Rails</title>
   <meta name="theme-color" content="#0B111E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Full-Screen Bright Daytime Street Map -->
-  <div id="map"></div>
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <!-- Top Floating Frosted-White Pill Bar -->
-  <header class="top-bar">
-    <div class="top-pill">
-      <span id="connDot" class="status-dot online"></span>
-      <div class="brand-copy">
-        <span class="brand-name">Near Dear</span>
-        <span class="brand-sub">Live Safety</span>
-      </div>
-      <span id="topRoomBadge" class="room-pill mono hidden"></span>
-      <button id="btnTopInvite" class="invite-btn hidden" type="button">Invite</button>
+  <header class="site-header">
+    <div class="header-left">
+      <a href="/" class="brand">
+        <span class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 21s-6-5.686-6-10a6 6 0 1 1 12 0c0 4.314-6 10-6 10z"/><circle cx="12" cy="11" r="2.2"/></svg>
+        </span>
+        <span class="brand-text">
+          <strong>Near Dear Map</strong>
+          <small>Live Companion Safety</small>
+        </span>
+      </a>
+
+      <nav class="top-nav" aria-label="Primary Views">
+        <button class="nav-link active" data-tab="live" type="button">Live Map</button>
+        <button class="nav-link" data-tab="friends" type="button">Companions <span id="navFriendCount" class="count-pill">0</span></button>
+        <button class="nav-link" data-tab="chat" type="button">Chat <span id="navChatUnread" class="unread-pill hidden">0</span></button>
+        <button class="nav-link" data-tab="timeline" type="button">Day Log</button>
+      </nav>
     </div>
 
-    <button id="btnMapLayer" class="layer-pill" type="button" title="Switch Streets / Hybrid">
-      <span id="layerLabel">Streets</span>
-    </button>
+    <div class="header-right">
+      <div id="netBadge" class="status-chip online">
+        <span class="status-dot"></span>
+        <span class="net-text">Connected</span>
+      </div>
+      <button id="btnHeaderInvite" class="btn btn-teal btn-sm hidden" type="button">+ Invite</button>
+    </div>
   </header>
 
-  <!-- Right Floating Map Controls -->
-  <div class="map-fabs">
-    <button id="btnRecenter" class="map-fab" type="button" title="Center on Me">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
-    </button>
-    <button id="btnFitBoth" class="map-fab hidden" type="button" title="Show Both Pins">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-    </button>
+  <div class="workspace">
+    <aside class="control-panel">
+      <!-- PANEL 1: LIVE SESSION -->
+      <section id="tab-live" class="tab-panel active">
+        <div id="setupCard" class="panel-block">
+          <div class="block-head">
+            <h2>Start Live Trip</h2>
+            <p>Share live location, covered path, room &amp; private chat, shortest follow directions, and live train rails everywhere.</p>
+          </div>
+
+          <div class="form-group">
+            <label for="inputName">Your Display Name</label>
+            <input id="inputName" class="input" type="text" placeholder="e.g., Rasmi or Rohan" autocomplete="name" />
+          </div>
+
+          <div class="form-group">
+            <label for="inputRoom">Trip Room Code</label>
+            <div class="input-row">
+              <input id="inputRoom" class="input mono" type="text" placeholder="e.g., SAFE-381" />
+              <button id="btnGenRoom" class="btn btn-subtle" type="button">New</button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="inputVehicle">Train or Vehicle Number <span class="opt">(Optional)</span></label>
+            <input id="inputVehicle" class="input" type="text" placeholder="e.g., 12728 Godavari Exp" />
+          </div>
+
+          <button id="btnConnect" class="btn btn-teal btn-block" type="button">
+            Connect &amp; Share Location
+          </button>
+        </div>
+
+        <div id="activeCard" class="panel-block hidden">
+          <div class="session-top">
+            <div>
+              <span class="live-tag">&bull; Live Session</span>
+              <h2 class="room-title mono" id="activeRoomCode">SAFE-381</h2>
+            </div>
+            <button id="btnCopyRoom" class="btn btn-outline btn-sm" type="button">Copy Link</button>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric">
+              <span class="metric-label">Speed</span>
+              <span id="teleSpeed" class="metric-value mono">0 km/h</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Covered Today</span>
+              <span id="teleDist" class="metric-value mono">0.00 km</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Nearest Station</span>
+              <span id="teleStation" class="metric-value">Locating...</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Offline Queue</span>
+              <span id="teleBuffer" class="metric-value mono">0 pts</span>
+            </div>
+          </div>
+
+          <div class="rail-status-bar">
+            <span id="teleLocation">Location: Waiting for GPS...</span>
+            <span id="teleRailLine" class="rail-badge hidden">Rail: Detecting track...</span>
+          </div>
+
+          <div class="action-row">
+            <button id="btnCenterMe" class="btn btn-subtle flex-1" type="button">Locate Me</button>
+            <button id="btnDisconnect" class="btn btn-danger-outline flex-1" type="button">Disconnect</button>
+          </div>
+        </div>
+
+        <div class="panel-block">
+          <div class="section-row">
+            <h3>Station Arrivals</h3>
+            <span class="hint">500m radius</span>
+          </div>
+          <div id="arrivalFeed" class="clean-list">
+            <div class="empty-msg">Arrival alerts appear automatically when entering a station zone.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 2: COMPANIONS -->
+      <section id="tab-friends" class="tab-panel">
+        <div class="panel-block">
+          <div class="block-head">
+            <h2>Active Companions</h2>
+            <p>Tap <strong>Follow</strong> for the shortest live road path or <strong>Personal DM</strong> for private 1-on-1 chat.</p>
+          </div>
+          <div id="friendsList" class="clean-list tall-list">
+            <div class="empty-msg">Join a room to see live companions and their covered trails.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 3: LIVE CHAT -->
+      <section id="tab-chat" class="tab-panel chat-panel">
+        <div class="chat-header">
+          <div class="chat-mode-toggle">
+            <button id="btnChatRoom" class="cm-btn active" type="button">Room Chat (All)</button>
+            <button id="btnChatDm" class="cm-btn" type="button">Personal DM</button>
+          </div>
+
+          <div id="dmRecipientRow" class="dm-row hidden">
+            <label for="dmRecipientSelect">Private chat with:</label>
+            <select id="dmRecipientSelect" class="input dm-select">
+              <option value="">Waiting for companions...</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="chatMessages" class="chat-messages">
+          <div class="empty-msg">Connect to a room to start chatting. Messages auto-delete after 7 days.</div>
+        </div>
+
+        <form id="chatForm" class="chat-input-bar">
+          <input id="chatInput" class="input chat-input" type="text" placeholder="Type a message..." autocomplete="off" />
+          <button id="btnSendChat" class="btn btn-teal" type="submit">Send</button>
+        </form>
+      </section>
+
+      <!-- PANEL 4: DAY LOG -->
+      <section id="tab-timeline" class="tab-panel">
+        <div class="panel-block">
+          <div class="section-row">
+            <div>
+              <h2>Covered Path &amp; Day Log</h2>
+              <p class="sub-note">Saved locally offline and synced when reconnected.</p>
+            </div>
+            <button id="btnExportJson" class="btn btn-outline btn-sm" type="button">Export JSON</button>
+          </div>
+
+          <div class="scrubber-panel">
+            <div class="section-row">
+              <span class="scrubber-label">Timeline Replay</span>
+              <span id="scrubberTime" class="mono scrubber-time">--:--</span>
+            </div>
+            <input id="dayScrubber" type="range" min="0" max="0" value="0" class="range-input" />
+          </div>
+
+          <div id="timelineList" class="clean-list tall-list">
+            <div class="empty-msg">No location history recorded today yet.</div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Bright Interactive Street / Hybrid Map Canvas -->
+    <main class="map-stage">
+      <div id="map"></div>
+
+      <div id="followBanner" class="follow-banner hidden">
+        <span class="follow-dot"></span>
+        <span id="followText">Following Companion &bull; Calculating shortest route...</span>
+        <button id="btnStopFollow" class="stop-follow-btn" type="button">Stop Following</button>
+      </div>
+
+      <!-- Only 2 Maps (Streets & Hybrid) + Rails Switch -->
+      <div class="map-toolbar">
+        <button id="btnToggleRails" class="toolbar-btn" type="button">Rails: OFF</button>
+        <div class="map-switch">
+          <button id="btnMapStreets" class="ms-btn active" type="button">Streets</button>
+          <button id="btnMapHybrid" class="ms-btn" type="button">Hybrid</button>
+        </div>
+      </div>
+    </main>
   </div>
 
-  <!-- MATTE-BLACK DECK 1: ONBOARDING -->
-  <section id="joinSheet" class="black-deck">
-    <div class="deck-handle"></div>
-    <h1 class="deck-title">Start Safety Circle</h1>
-    <p class="deck-sub">Share your live location on the street map with daily distance, steps, and instant SOS.</p>
+  <nav class="mobile-tabbar" aria-label="Mobile Navigation">
+    <button class="mob-tab active" data-tab="live" type="button">Live</button>
+    <button class="mob-tab" data-tab="friends" type="button">People</button>
+    <button class="mob-tab" data-tab="chat" type="button">Chat <span id="mobChatUnread" class="unread-pill hidden">0</span></button>
+    <button class="mob-tab" data-tab="timeline" type="button">Day Log</button>
+  </nav>
 
-    <div class="form-row">
-      <input id="inputName" class="deck-input" type="text" placeholder="Your name (e.g., Rasmi)" autocomplete="name" />
-    </div>
-
-    <div class="form-row code-row">
-      <input id="inputRoom" class="deck-input code-input mono" type="text" placeholder="Room code (e.g., SAFE-381)" />
-      <button id="btnNewCode" class="deck-ghost-btn" type="button">New</button>
-    </div>
-
-    <button id="btnStartShare" class="teal-cta" type="button">
-      Start Live Tracking
-    </button>
-  </section>
-
-  <!-- MATTE-BLACK DECK 2: ACTIVE TELEMETRY -->
-  <section id="circleSheet" class="black-deck hidden">
-    <div class="deck-handle"></div>
-
-    <!-- Header Row: Status + Tab Toggle -->
-    <div class="deck-top-row">
-      <div class="live-indicator">
-        <span class="green-dot"></span>
-        <span id="fhHeaderText">Live Tracking &bull; Active</span>
-      </div>
-      <div class="mini-tabs">
-        <button class="mtab active" data-view="radar" type="button">Live</button>
-        <button class="mtab" data-view="timeline" type="button">Timeline</button>
-      </div>
-    </div>
-
-    <!-- VIEW 1: LIVE TELEMETRY -->
-    <div id="view-radar" class="dview active">
-      <!-- Primary Street & Motion Readout -->
-      <div class="location-hero">
-        <div class="loc-main">
-          <div id="fhStreet" class="hero-street">Acquiring GPS street...</div>
-          <div id="fhSubMeta" class="hero-sub">Waiting for GPS fix...</div>
-        </div>
-        <button id="btnZoomFriend" class="locate-btn hidden" type="button">Locate</button>
-      </div>
-
-      <!-- Waiting for Friend Strip (Hidden once friend joins) -->
-      <div id="waitingBox" class="waiting-strip">
-        <span>Waiting for friend to join</span>
-        <div class="ws-btns">
-          <button id="btnShareWa" class="ws-wa" type="button">WhatsApp</button>
-          <button id="btnCopyLink" class="ws-copy" type="button">Copy</button>
-        </div>
-      </div>
-
-      <!-- 3 Sleek Dark Metric Pills (Matches Design 3) -->
-      <div class="metric-grid">
-        <div class="metric-pill">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-6-5.686-6-10a6 6 0 1 1 12 0c0 4.314-6 10-6 10z"/><circle cx="12" cy="11" r="2"/></svg>
-          <div>
-            <strong id="valTotalDist" class="mono">0.00</strong>
-            <span>KM</span>
-          </div>
-        </div>
-        <div class="metric-pill">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 4v16M7 4v16"/></svg>
-          <div>
-            <strong id="valStepCount" class="mono">0</strong>
-            <span>STEPS</span>
-          </div>
-        </div>
-        <div class="metric-pill">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="16" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/></svg>
-          <div>
-            <strong id="valBattery" class="mono">--%</strong>
-            <span>BAT</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Bottom Action Row: Teal I'm Safe + Crimson Slide for SOS -->
-      <div class="action-row">
-        <button id="btnCheckIn" class="safe-btn" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-          <span>I'm Safe</span>
-        </button>
-
-        <div id="sosSliderTrack" class="sos-track">
-          <div id="sosThumb" class="sos-thumb" role="button" tabindex="0" aria-label="Slide for SOS">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/><polyline points="15 18 21 12 15 6"/></svg>
-          </div>
-          <span id="sosSliderLabel" class="sos-label">Slide for SOS</span>
-        </div>
-      </div>
-
-      <div class="deck-footer">
-        <span id="selfStreet" class="self-mini">You: Locating...</span>
-        <button id="btnLeave" class="end-btn" type="button">End Session</button>
-      </div>
-    </div>
-
-    <!-- VIEW 2: DAY TIMELINE & GPX EXPORT -->
-    <div id="view-timeline" class="dview">
-      <div class="tl-summary">
-        <div><span>Distance</span><strong id="tlDist" class="mono">0.00 km</strong></div>
-        <div><span>Steps</span><strong id="tlSteps" class="mono">0</strong></div>
-        <button id="btnExportGpx" class="ws-copy" type="button">Export GPX</button>
-      </div>
-
-      <div class="scrubber-wrap">
-        <div class="scrubber-top">
-          <span>Replay Today's Route</span>
-          <span id="scrubberTime" class="mono">--:--</span>
-        </div>
-        <input id="dayScrubber" type="range" min="0" max="0" value="0" class="deck-slider" />
-      </div>
-
-      <div id="timelineFeed" class="tl-feed">
-        <div class="empty-tl">Stops, check-ins, and SOS events appear here as you move.</div>
-      </div>
-    </div>
-  </section>
-
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/socket.io-client@4.8.4/dist/socket.io.min.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/socket.io/socket.io.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
