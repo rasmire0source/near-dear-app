@@ -38,7 +38,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const pruneOldChats = (list) => (Array.isArray(list) ? list : []).filter((m) => m && Number(m.ts) >= Date.now() - SEVEN_DAYS_MS);
 
-  let session = safeJson(localStorage.getItem(STORAGE_KEY), null);
+  // Use sessionStorage so each browser tab has its own unique userId
+  let session = safeJson(sessionStorage.getItem(STORAGE_KEY), null);
   let eodLogs = safeJson(localStorage.getItem(LOGS_KEY), []).filter(
     (p) => p && new Date(p.timestamp).toISOString().slice(0, 10) === todayStr()
   );
@@ -526,6 +527,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
     socket.on("room_snapshot", (list) => {
       if (!Array.isArray(list)) return;
+      Object.keys(liveMembers).forEach((id) => {
+        if (!session || id !== session.userId) delete liveMembers[id];
+      });
       list.forEach((m) => {
         if (!m || !m.userId) return;
         liveMembers[m.userId] = m;
@@ -819,7 +823,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const room = byId("inputRoom").value.trim().toUpperCase() || ("SAFE-" + Math.floor(100 + Math.random() * 900));
     const vehicle = byId("inputVehicle").value.trim();
     session = { userId: "u_" + Math.random().toString(36).slice(2, 9), name, room, vehicle, connectedAt: Date.now() };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(session));
     startTrackingSession();
   };
 
@@ -829,7 +833,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
     if (wakeLock) wakeLock.release().catch(() => {});
     if (session && socket) socket.emit("leave_room", { roomCode: session.room, userId: session.userId });
-    localStorage.removeItem(STORAGE_KEY);
+    sessionStorage.removeItem(STORAGE_KEY);
     session = null;
     byId("activeCard").classList.add("hidden");
     byId("btnHeaderInvite").classList.add("hidden");
@@ -900,7 +904,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (invitedRoom) {
     if (session && session.room !== invitedRoom) {
-      localStorage.removeItem(STORAGE_KEY);
+      sessionStorage.removeItem(STORAGE_KEY);
       session = null;
     }
     byId("inputRoom").value = invitedRoom;
