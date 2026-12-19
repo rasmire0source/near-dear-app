@@ -44,6 +44,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastAnnouncedStation = null;
   let latestOwnPoint = null;
   let scrubberMarker = null;
+  let hasCenteredSelf = false;
 
   const liveMembers = {};
   const memberTrails = {};
@@ -67,7 +68,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastRailQueryTime = 0;
 
   // =========================================================================
-  // 1. MAP: ONLY STREETS & HYBRID + RAILS OVERLAY
+  // 1. MAP: STREETS & HYBRID + RAILS OVERLAY
   // =========================================================================
   const streetsLayer = L.tileLayer("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
     maxZoom: 20, attribution: "Map data &copy; Google"
@@ -471,7 +472,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // =========================================================================
-  // 5. SOCKET.IO LIVE SYNC
+  // 5. SOCKET.IO LIVE SYNC (FIXED: INSTANT LOCATION BROADCAST ON JOIN/CONNECT)
   // =========================================================================
   function updateNetworkUI() {
     const online = Boolean(navigator.onLine && socket && socket.connected);
@@ -494,6 +495,8 @@ document.addEventListener("DOMContentLoaded", () => {
       updateNetworkUI();
       if (session) {
         socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
+        // Immediately push our latest GPS pin if we already have one
+        if (latestOwnPoint) socket.emit("location_update", latestOwnPoint);
         flushOfflineBuffer();
       }
     });
@@ -514,8 +517,18 @@ document.addEventListener("DOMContentLoaded", () => {
       renderFriendsList();
     });
 
-    socket.on("member_joined", ({ name }) => {
+    socket.on("member_joined", ({ userId, name }) => {
       showToast(`${name} joined the room`);
+      // Add friend to Companions immediately even before their first GPS fix arrives
+      if (userId && !liveMembers[userId]) {
+        liveMembers[userId] = { userId, name, online: true };
+        refreshDmDropdown();
+        renderFriendsList();
+      }
+      // Immediately send our current location & trail to the new friend
+      if (session && latestOwnPoint) {
+        socket.emit("location_update", latestOwnPoint);
+      }
       if (session && eodLogs.length > 0) {
         socket.emit("trail_batch", { roomCode: session.room, points: eodLogs.slice(-150) });
       }
@@ -523,18 +536,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
     socket.on("member_moved", (m) => {
       if (!m || !m.userId) return;
+      const isFirstPin = !friendMarkers[m.userId];
       liveMembers[m.userId] = m;
-      upsertMapPin(m);
-      updateCoveredTrail(m.userId, m.lat, m.lng, false);
+      if (Number.isFinite(m.lat) && Number.isFinite(m.lng)) {
+        upsertMapPin(m);
+        updateCoveredTrail(m.userId, m.lat, m.lng, false);
+        if (isFirstPin) showToast(`${m.name}'s live location is now on the map`);
+      }
       refreshDmDropdown();
       renderFriendsList();
       if (followingUserId === m.userId) updateFollowRoute();
 
-      const { station, distanceMeters } = findNearestStation(m.lat, m.lng);
-      const key = `${m.userId}_${station.code || station.name}`;
-      if (distanceMeters <= 500 && !window[key]) {
-        window[key] = true;
-        triggerArrivalAlert(m.name, station);
+      if (Number.isFinite(m.lat) && Number.isFinite(m.lng)) {
+        const { station, distanceMeters } = findNearestStation(m.lat, m.lng);
+        const key = `${m.userId}_${station.code || station.name}`;
+        if (distanceMeters <= 500 && !window[key]) {
+          window[key] = true;
+          triggerArrivalAlert(m.name, station);
+        }
       }
     });
 
@@ -631,6 +650,10 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("teleDist").textContent = `${(calcPathMeters(eodLogs) / 1000).toFixed(2)} km`;
     renderFriendsList();
     upsertMapPin(pt);
+    if (!hasCenteredSelf) {
+      hasCenteredSelf = true;
+      map.setView([lat, lng], 15);
+    }
     if (followingUserId) updateFollowRoute();
 
     if (socket && socket.connected && navigator.onLine) {
@@ -674,26 +697,27 @@ document.addEventListener("DOMContentLoaded", () => {
     members.forEach((member) => {
       const isSelf = session && member.userId === session.userId;
       const isFollowing = followingUserId === member.userId;
+      const hasCoords = Number.isFinite(member.lat) && Number.isFinite(member.lng);
       const card = document.createElement("div");
       card.className = "list-card friend-card";
       card.innerHTML = `
         <div class="friend-top">
           <div>
             <strong>${escapeHtml(member.name)} ${isSelf ? "(You)" : ""}</strong>
-            <div class="meta-line">${escapeHtml(member.placeName || member.nearestStation || "Locating...")} &bull; ${member.speedKmh || 0} km/h</div>
+            <div class="meta-line">${hasCoords ? `${escapeHtml(member.placeName || member.nearestStation || "Live")} &bull; ${member.speedKmh || 0} km/h` : "Waiting for GPS permission..."}</div>
             ${member.railLine ? `<div class="meta-line" style="color:#FCD34D">Rail: ${escapeHtml(member.railLine)}</div>` : ""}
           </div>
         </div>
         ${isSelf ? "" : `
           <div class="friend-actions">
-            <button class="btn btn-xs ${isFollowing ? "btn-danger-outline" : "btn-blue"} flex-1 btn-follow-user" type="button">
+            <button class="btn btn-xs ${isFollowing ? "btn-danger-outline" : "btn-blue"} flex-1 btn-follow-user" type="button" ${hasCoords ? "" : "disabled"}>
               ${isFollowing ? "Stop Follow" : "Follow Shortest Path"}
             </button>
             <button class="btn btn-xs btn-subtle btn-dm-user" type="button">Personal DM</button>
           </div>`}
       `;
       card.querySelector(".friend-top").onclick = () => {
-        if (Number.isFinite(member.lat)) map.setView([member.lat, member.lng], 16);
+        if (hasCoords) map.setView([member.lat, member.lng], 16);
       };
       if (!isSelf) {
         card.querySelector(".btn-follow-user").onclick = () => isFollowing ? stopFollowing() : startFollowing(member.userId);
@@ -713,12 +737,16 @@ document.addEventListener("DOMContentLoaded", () => {
   function copyInviteLink() {
     if (!session) return;
     const url = `${window.location.origin}/?room=${encodeURIComponent(session.room)}`;
-    navigator.clipboard.writeText(url).catch(() => {});
-    showToast(`Invite link copied for ${session.room}`);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(() => showToast(`Invite link copied for ${session.room}`)).catch(() => prompt("Copy invite link:", url));
+    } else {
+      prompt("Copy invite link:", url);
+    }
   }
 
   function startTrackingSession() {
     if (!session) return;
+    hasCenteredSelf = false;
     byId("setupCard").classList.add("hidden");
     byId("activeCard").classList.remove("hidden");
     byId("btnHeaderInvite").classList.remove("hidden");
@@ -733,12 +761,20 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     renderChatMessages();
 
-    if ("geolocation" in navigator && watchId === null) {
-      watchId = navigator.geolocation.watchPosition(
+    if ("geolocation" in navigator) {
+      // Fast initial fix (works indoors within 1-2 seconds)
+      navigator.geolocation.getCurrentPosition(
         (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
-        (err) => showToast(`GPS notice: ${err.message}`),
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+        () => {},
+        { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
       );
+      if (watchId === null) {
+        watchId = navigator.geolocation.watchPosition(
+          (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
+          (err) => showToast(`GPS notice: ${err.message}`),
+          { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+        );
+      }
     }
   }
 
@@ -826,8 +862,18 @@ document.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("online", () => { updateNetworkUI(); flushOfflineBuffer(); });
   window.addEventListener("offline", updateNetworkUI);
 
-  const sharedRoom = new URLSearchParams(window.location.search).get("room");
-  if (sharedRoom && !session) byId("inputRoom").value = sharedRoom.trim().toUpperCase();
+  // FIXED: Always honor ?room=CODE or /t/CODE invite links, even if user had an old session
+  const urlRoom = new URLSearchParams(window.location.search).get("room");
+  const pathMatch = window.location.pathname.match(/\/t\/([^/]+)/i);
+  const invitedRoom = (urlRoom || (pathMatch ? decodeURIComponent(pathMatch[1]) : "")).trim().toUpperCase();
+
+  if (invitedRoom) {
+    if (session && session.room !== invitedRoom) {
+      localStorage.removeItem(STORAGE_KEY);
+      session = null;
+    }
+    byId("inputRoom").value = invitedRoom;
+  }
 
   updateNetworkUI();
   renderVisibleStationGeofences();
