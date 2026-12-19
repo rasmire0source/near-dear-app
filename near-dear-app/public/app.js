@@ -1,3 +1,10 @@
+// Clear any old Service Worker cache so phones always load the latest code
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.getRegistrations().then((regs) => {
+    regs.forEach((r) => r.unregister());
+  }).catch(() => {});
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   const socket = typeof io === "function" ? io({ reconnection: true, reconnectionDelay: 1500 }) : null;
 
@@ -60,7 +67,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastFollowRouteFetch = 0;
 
   let railsOverlayVisible = false;
-  let currentPlaceName = "Locating...";
+  let currentPlaceName = "";
   let currentRailLine = "";
   let lastGeocodePos = null;
   let lastGeocodeTime = 0;
@@ -68,7 +75,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastRailQueryTime = 0;
 
   // =========================================================================
-  // 1. MAP: STREETS & HYBRID + RAILS OVERLAY
+  // 1. MAP: ONLY STREETS & HYBRID + RAILS OVERLAY
   // =========================================================================
   const streetsLayer = L.tileLayer("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
     maxZoom: 20, attribution: "Map data &copy; Google"
@@ -119,7 +126,7 @@ document.addEventListener("DOMContentLoaded", () => {
   byId("btnToggleRails").onclick = () => setRailsOverlay(!railsOverlayVisible);
 
   // =========================================================================
-  // 2. GEO, STATIONS & WORLDWIDE RAIL DETECTION
+  // 2. GEO, STATIONS & NON-BLOCKING LOCATION / RAIL LOOKUP
   // =========================================================================
   function haversineMeters(lat1, lon1, lat2, lon2) {
     const R = 6371000;
@@ -196,22 +203,37 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (_) {}
   }
 
-  async function updateLivePlaceName(lat, lng) {
-    if (!navigator.onLine) return `${lat.toFixed(4)}, ${lng.toFixed(4)} (Offline)`;
+  // Non-blocking background reverse-geocoding (never stalls pin or socket broadcast)
+  async function refreshPlaceNameInBackground(lat, lng) {
+    if (!navigator.onLine) return;
     const moved = lastGeocodePos ? haversineMeters(lat, lng, lastGeocodePos.lat, lastGeocodePos.lng) : 9999;
-    if (moved < 300 && Date.now() - lastGeocodeTime < 25000) return currentPlaceName;
+    if (moved < 300 && Date.now() - lastGeocodeTime < 25000) return;
     lastGeocodePos = { lat, lng };
     lastGeocodeTime = Date.now();
     try {
-      const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=14`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=14`, {
+        signal: controller.signal
+      });
+      clearTimeout(timer);
       if (res.ok) {
         const data = await res.json();
         const a = data.address || {};
         const parts = [a.suburb || a.town || a.village || a.road, a.city || a.county || a.state_district, a.state].filter(Boolean);
-        currentPlaceName = parts.length ? [...new Set(parts)].join(", ") : (data.display_name || `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+        currentPlaceName = parts.length ? [...new Set(parts)].join(", ") : (data.display_name || "");
+        if (currentPlaceName) {
+          byId("teleLocation").textContent = `Location: ${currentPlaceName}`;
+          if (latestOwnPoint && session) {
+            latestOwnPoint.placeName = currentPlaceName;
+            liveMembers[session.userId] = latestOwnPoint;
+            upsertMapPin(latestOwnPoint);
+            renderFriendsList();
+            if (socket && socket.connected) socket.emit("location_update", latestOwnPoint);
+          }
+        }
       }
     } catch (_) {}
-    return currentPlaceName;
   }
 
   async function fetchNearbyRailsAndStations(lat, lng) {
@@ -472,7 +494,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // =========================================================================
-  // 5. SOCKET.IO LIVE SYNC (FIXED: INSTANT LOCATION BROADCAST ON JOIN/CONNECT)
+  // 5. SOCKET.IO LIVE SYNC
   // =========================================================================
   function updateNetworkUI() {
     const online = Boolean(navigator.onLine && socket && socket.connected);
@@ -495,7 +517,6 @@ document.addEventListener("DOMContentLoaded", () => {
       updateNetworkUI();
       if (session) {
         socket.emit("join_room", { roomCode: session.room, userId: session.userId, name: session.name });
-        // Immediately push our latest GPS pin if we already have one
         if (latestOwnPoint) socket.emit("location_update", latestOwnPoint);
         flushOfflineBuffer();
       }
@@ -519,19 +540,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     socket.on("member_joined", ({ userId, name }) => {
       showToast(`${name} joined the room`);
-      // Add friend to Companions immediately even before their first GPS fix arrives
       if (userId && !liveMembers[userId]) {
         liveMembers[userId] = { userId, name, online: true };
         refreshDmDropdown();
         renderFriendsList();
       }
-      // Immediately send our current location & trail to the new friend
-      if (session && latestOwnPoint) {
-        socket.emit("location_update", latestOwnPoint);
-      }
-      if (session && eodLogs.length > 0) {
-        socket.emit("trail_batch", { roomCode: session.room, points: eodLogs.slice(-150) });
-      }
+      if (session && latestOwnPoint) socket.emit("location_update", latestOwnPoint);
+      if (session && eodLogs.length > 0) socket.emit("trail_batch", { roomCode: session.room, points: eodLogs.slice(-150) });
     });
 
     socket.on("member_moved", (m) => {
@@ -602,19 +617,17 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // =========================================================================
-  // 6. GPS TRACKING, MINIMIZE RECOVERY & UI EVENTS
+  // 6. INSTANT NON-BLOCKING GPS HANDLER
   // =========================================================================
-  async function handleNewCoordinates(lat, lng, speedMs) {
+  function handleNewCoordinates(lat, lng, speedMs) {
     if (!session || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
     const speedKmh = speedMs && speedMs > 0 ? Math.round(speedMs * 3.6) : 0;
-
-    const placeName = await updateLivePlaceName(lat, lng);
-    fetchNearbyRailsAndStations(lat, lng);
     const { station: nearest, distanceMeters: minDist } = findNearestStation(lat, lng);
+    const displayPlace = currentPlaceName || `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
 
     byId("teleSpeed").textContent = `${speedKmh} km/h`;
     byId("teleStation").textContent = `${nearest.code || nearest.name} (${(minDist / 1000).toFixed(1)} km)`;
-    byId("teleLocation").textContent = `Location: ${placeName}`;
+    byId("teleLocation").textContent = `Location: ${displayPlace}`;
 
     const stKey = nearest.code || nearest.name;
     if (minDist <= 500 && lastAnnouncedStation !== stKey) {
@@ -630,7 +643,8 @@ document.addEventListener("DOMContentLoaded", () => {
       userId: session.userId,
       name: session.name,
       vehicle: session.vehicle || "",
-      lat, lng, speedKmh, placeName,
+      lat, lng, speedKmh,
+      placeName: displayPlace,
       railLine: currentRailLine || "",
       nearestStation: nearest.code ? `${nearest.name} (${nearest.code})` : nearest.name,
       timestamp: Date.now()
@@ -650,12 +664,14 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("teleDist").textContent = `${(calcPathMeters(eodLogs) / 1000).toFixed(2)} km`;
     renderFriendsList();
     upsertMapPin(pt);
+
     if (!hasCenteredSelf) {
       hasCenteredSelf = true;
       map.setView([lat, lng], 15);
     }
     if (followingUserId) updateFollowRoute();
 
+    // Immediately broadcast to room (never blocked by geocoding)
     if (socket && socket.connected && navigator.onLine) {
       socket.emit("location_update", pt);
       if (offlineBuffer.length > 0) flushOfflineBuffer();
@@ -664,6 +680,10 @@ document.addEventListener("DOMContentLoaded", () => {
       localStorage.setItem(BUFFER_KEY, JSON.stringify(offlineBuffer));
       updateNetworkUI();
     }
+
+    // Run place name & railway track lookups in the background
+    refreshPlaceNameInBackground(lat, lng);
+    fetchNearbyRailsAndStations(lat, lng);
   }
 
   function upsertMapPin(member) {
@@ -752,6 +772,10 @@ document.addEventListener("DOMContentLoaded", () => {
     byId("btnHeaderInvite").classList.remove("hidden");
     byId("activeRoomCode").textContent = session.room;
 
+    // Show self immediately in Companions list
+    liveMembers[session.userId] = { userId: session.userId, name: session.name, online: true };
+    renderFriendsList();
+
     eodLogs.forEach((pt) => updateCoveredTrail(session.userId, pt.lat, pt.lng, true));
     byId("teleDist").textContent = `${(calcPathMeters(eodLogs) / 1000).toFixed(2)} km`;
 
@@ -761,20 +785,28 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     renderChatMessages();
 
-    if ("geolocation" in navigator) {
-      // Fast initial fix (works indoors within 1-2 seconds)
-      navigator.geolocation.getCurrentPosition(
+    if (!("geolocation" in navigator)) {
+      byId("teleLocation").textContent = "Location: GPS not supported on this browser";
+      return;
+    }
+
+    const onGpsError = (err) => {
+      byId("teleLocation").textContent = `GPS Error: ${err.message} (Allow Location in browser settings)`;
+      showToast(`GPS blocked: ${err.message}`);
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
+      onGpsError,
+      { enableHighAccuracy: false, maximumAge: 30000, timeout: 10000 }
+    );
+
+    if (watchId === null) {
+      watchId = navigator.geolocation.watchPosition(
         (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
-        () => {},
-        { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
+        onGpsError,
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
       );
-      if (watchId === null) {
-        watchId = navigator.geolocation.watchPosition(
-          (pos) => handleNewCoordinates(pos.coords.latitude, pos.coords.longitude, pos.coords.speed),
-          (err) => showToast(`GPS notice: ${err.message}`),
-          { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
-        );
-      }
     }
   }
 
@@ -862,7 +894,6 @@ document.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("online", () => { updateNetworkUI(); flushOfflineBuffer(); });
   window.addEventListener("offline", updateNetworkUI);
 
-  // FIXED: Always honor ?room=CODE or /t/CODE invite links, even if user had an old session
   const urlRoom = new URLSearchParams(window.location.search).get("room");
   const pathMatch = window.location.pathname.match(/\/t\/([^/]+)/i);
   const invitedRoom = (urlRoom || (pathMatch ? decodeURIComponent(pathMatch[1]) : "")).trim().toUpperCase();
